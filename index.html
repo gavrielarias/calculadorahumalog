@@ -487,288 +487,340 @@
 </div>
 
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@2.47.0/tabler-icons.min.css">
-<script>
-const LS_SETTINGS = 'gabriel_settings_v4';
-const LS_HISTORY = 'gabriel_history_v3';
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+  import { getFirestore, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
-let settings = { isf: 45, target: 100, ic: 12, duration: 4 };
-let history = [];
-let timerInterval = null, timerSecs = 900;
-let lastCarbSource = 'manual';
-
-function loadData() {
-  try { const s = localStorage.getItem(LS_SETTINGS); if (s) settings = JSON.parse(s); } catch(e){}
-  try { const h = localStorage.getItem(LS_HISTORY); if (h) history = JSON.parse(h); } catch(e){}
-  updateICHint();
-  fillSettings();
-}
-function saveLS() {
-  try { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); } catch(e){}
-  try { localStorage.setItem(LS_HISTORY, JSON.stringify(history)); } catch(e){}
-}
-function updateICHint() {
-  const el = document.getElementById('ic-hint');
-  if (el) el.textContent = '1U de Humalog cubre ' + settings.ic + 'g de carbohidratos';
-}
-function fillSettings() {
-  document.getElementById('s-isf').value = settings.isf;
-  document.getElementById('s-target').value = settings.target;
-  document.getElementById('s-ic').value = settings.ic;
-  document.getElementById('s-dur').value = settings.duration;
-}
-function saveSettings() {
-  settings.isf = parseFloat(document.getElementById('s-isf').value) || 45;
-  settings.target = parseFloat(document.getElementById('s-target').value) || 100;
-  settings.ic = parseFloat(document.getElementById('s-ic').value) || 12;
-  settings.duration = parseFloat(document.getElementById('s-dur').value) || 4;
-  saveLS();
-  updateICHint();
-  const t = document.getElementById('save-toast');
-  t.style.display = 'block';
-  setTimeout(() => t.style.display = 'none', 2000);
-}
-
-function showView(v) {
-  ['main','hypo','history','settings'].forEach(id => {
-    document.getElementById('view-'+id).classList.toggle('active', id === v);
-  });
-  if (v === 'history') renderHistory();
-  if (v === 'settings') fillSettings();
-  if (v !== 'hypo') stopTimer();
-  window.scrollTo(0, 0);
-}
-
-function getHypoLevel(bg) { if (bg < 54) return 2; if (bg < 70) return 1; return 0; }
-
-function onBgChange() {
-  clearResult();
-  const bg = parseFloat(document.getElementById('bg').value);
-  const h = document.getElementById('bg-level-hint');
-  if (!bg || bg <= 0) { h.style.display = 'none'; return; }
-  if (bg < 54) {
-    h.style.display = 'block';
-    h.style.background = 'var(--red-bg)';
-    h.style.color = 'var(--red)';
-    h.innerHTML = '<b>Nivel 2</b> — Glucemia crítica. No calcular dosis. <span class="lk" onclick="showView(\'hypo\')">Ver protocolo →</span>';
-  } else if (bg < 70) {
-    h.style.display = 'block';
-    h.style.background = 'var(--amber-bg)';
-    h.style.color = 'var(--amber)';
-    h.innerHTML = '<b>Nivel 1</b> — Hipoglucemia. No corregir con insulina. <span class="lk" onclick="showView(\'hypo\')">Ver regla 15-15 →</span>';
-  } else { h.style.display = 'none'; }
-}
-
-function calcIOB(u, hrs) { if (!u || !hrs || hrs >= settings.duration) return 0; return Math.max(0, u * (1 - hrs / settings.duration)); }
-function round05(v) { return Math.round(v * 2) / 2; }
-
-function toggleDose2() {
-  const b = document.getElementById('dose2-block');
-  const btn = document.getElementById('btn-dose2');
-  const vis = b.style.display !== 'none';
-  b.style.display = vis ? 'none' : 'block';
-  btn.textContent = vis ? '+ Segunda dosis previa' : '− Quitar segunda dosis';
-  clearResult();
-}
-function toggleMeal() {
-  document.getElementById('meal-block').style.display = document.getElementById('meal-toggle').checked ? 'block' : 'none';
-  clearResult();
-}
-function clearResult() { document.getElementById('result').innerHTML = ''; }
-
-async function handlePhoto(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  lastCarbSource = 'foto';
-  const status = document.getElementById('photo-status');
-  const bd = document.getElementById('breakdown');
-  status.style.display = 'block';
-  status.innerHTML = '<span class="spinner"></span> Analizando la foto...';
-  bd.style.display = 'none';
-
-  try {
-    const b64 = await new Promise((res, rej) => {
-      const r = new FileReader();
-      r.onload = () => res(r.result.split(',')[1]);
-      r.onerror = rej;
-      r.readAsDataURL(file);
-    });
-    const mediaType = file.type || 'image/jpeg';
-
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "claude-sonnet-4-6",
-        max_tokens: 1000,
-        messages: [{
-          role: "user",
-          content: [
-            { type: "image", source: { type: "base64", media_type: mediaType, data: b64 } },
-            { type: "text", text: "Eres un asistente nutricional para una persona con diabetes tipo 1 en Costa Rica. Analiza esta foto de comida e identifica cada alimento visible con su contenido aproximado de carbohidratos en gramos. Considera porciones típicas costarricenses (gallo pinto, arroz, frijoles, plátano, tortilla, etc). Responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional, sin markdown, con esta estructura exacta: {\"items\":[{\"alimento\":\"nombre\",\"carbos\":number}],\"total\":number,\"nota\":\"breve nota educativa de máximo 12 palabras sobre cómo estimar\"}. Los carbos son gramos netos de carbohidrato. Si no puedes ver comida claramente, devuelve items vacío y total 0 con nota explicativa." }
-          ]
-        }]
-      })
-    });
-
-    const data = await response.json();
-    let text = data.content.filter(c => c.type === 'text').map(c => c.text).join('').trim();
-    text = text.replace(/```json/g, '').replace(/```/g, '').trim();
-    const parsed = JSON.parse(text);
-
-    if (!parsed.items || parsed.items.length === 0) {
-      status.innerHTML = '<span style="color:var(--amber)">No se identificó comida con claridad. Ingresá los carbos manualmente.</span>';
-      return;
-    }
-
-    let bdHtml = '<div class="breakdown-title">Desglose estimado</div>';
-    parsed.items.forEach(it => {
-      bdHtml += `<div class="bd-row"><span class="food">${it.alimento}</span><span class="g">~${Math.round(it.carbos)}g</span></div>`;
-    });
-    bdHtml += `<div class="bd-total"><span>Total</span><span class="g">~${Math.round(parsed.total)}g</span></div>`;
-    if (parsed.nota) bdHtml += `<div style="font-size:11px; color:var(--text-dim); margin-top:9px; line-height:1.5;"><i class="ti ti-bulb" style="vertical-align:-1px;"></i> ${parsed.nota}</div>`;
-    bd.innerHTML = bdHtml;
-    bd.style.display = 'block';
-
-    document.getElementById('carbs').value = Math.round(parsed.total);
-    status.innerHTML = '<span style="color:var(--green)"><i class="ti ti-check"></i> Estimación lista — revisá y ajustá si hace falta</span>';
-    clearResult();
-
-  } catch (err) {
-    status.innerHTML = '<span style="color:var(--red)">No se pudo analizar (¿hay internet?). Ingresá los carbos manualmente.</span>';
-  }
-}
-
-function calculate() {
-  const bg = parseFloat(document.getElementById('bg').value);
-  if (!bg || bg < 20) { alert('Ingresá la glucemia actual.'); return; }
-
-  const level = getHypoLevel(bg);
-  const d1u = parseFloat(document.getElementById('d1u').value) || 0;
-  const d1h = parseFloat(document.getElementById('d1h').value) || 0;
-  const d2u = parseFloat(document.getElementById('d2u').value) || 0;
-  const d2h = parseFloat(document.getElementById('d2h').value) || 0;
-  const carbsVal = document.getElementById('meal-toggle').checked ? (parseFloat(document.getElementById('carbs').value) || 0) : 0;
-
-  const totalIOB = calcIOB(d1u, d1h) + calcIOB(d2u, d2h);
-  const grossCorr = (bg - settings.target) / settings.isf;
-  const netCorr = grossCorr - totalIOB;
-  const mealBolus = carbsVal > 0 ? carbsVal / settings.ic : 0;
-  const totalRaw = netCorr + mealBolus;
-  const totalDose = level > 0 ? 0 : Math.max(0, round05(totalRaw));
-  const stackWarn = (d1h > 0 && d1h <= 2 && d1u > 0) || (d2h > 0 && d2h <= 2 && d2u > 0);
-
-  const entry = {
-    ts: new Date().toISOString(), bg, d1u, d1h, d2u, d2h,
-    iob: +totalIOB.toFixed(1), grossCorr: +grossCorr.toFixed(1), netCorr: +netCorr.toFixed(1),
-    carbs: carbsVal, carbSource: carbsVal > 0 ? lastCarbSource : '', mealBolus: +mealBolus.toFixed(1),
-    totalDose, hypoLevel: level, isf: settings.isf, target: settings.target, ic: settings.ic
+  // 1. TUS CREDENCIALES DE FIREBASE
+  const firebaseConfig = {
+    apiKey: "TU_API_KEY",
+    authDomain: "TU_PROJECT_ID.firebaseapp.com",
+    projectId: "TU_PROJECT_ID",
+    storageBucket: "TU_PROJECT_ID.appspot.com",
+    messagingSenderId: "TU_SENDER_ID",
+    appId: "TU_APP_ID"
   };
-  history = [entry, ...history].slice(0, 300);
-  saveLS();
-  renderResult(entry, stackWarn, totalRaw);
-  lastCarbSource = 'manual';
-}
 
-function renderResult(e, stackWarn, totalRaw) {
-  const r = document.getElementById('result');
-  let html = '<div class="result-card">';
+  // Inicializar Firebase y Firestore
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
 
-  if (e.hypoLevel === 2) {
-    html += `<div class="alert-band alert-danger"><div class="at"><i class="ti ti-alert-triangle"></i> Hipoglucemia Nivel 2 — &lt;54 mg/dL</div><div class="ad">No administrar insulina.<br>Si puede ingerir: 15g glucosa rápida (regla 15-15).<br>Si no puede ingerir: glucagón inmediato.<br>Reevaluar tratamiento con médico.</div><button class="inline-action" onclick="showView('hypo')">Ver protocolo completo →</button></div>`;
-  } else if (e.hypoLevel === 1) {
-    html += `<div class="alert-band alert-warn"><div class="at"><i class="ti ti-alert-circle"></i> Hipoglucemia Nivel 1 — 54–69 mg/dL</div><div class="ad">No administrar insulina.<br>Consumir 15g de carbos rápidos, medir en 15 min, repetir si sigue &lt;70.</div><button class="inline-action" onclick="showView('hypo')">Iniciar temporizador 15-15 →</button></div>`;
-  } else {
-    if (stackWarn) html += `<div class="alert-mini" style="background:var(--amber-bg); color:var(--amber);"><i class="ti ti-stack-2"></i> Dosis reciente (&lt;2h) — IOB elevado, riesgo de apilamiento.</div>`;
-    const dc = e.totalDose === 0 ? 'var(--green)' : 'var(--text)';
-    html += `<div class="dose-hero"><div class="dose-label">Dosis recomendada</div><div class="dose-num display-font" style="color:${dc};">${e.totalDose}</div><div class="dose-unit">unidades de Humalog</div>`;
-    if (totalRaw < 0 && e.carbs === 0) html += `<div class="dose-note" style="color:var(--green);">El IOB activo ya bajará la glucemia. No corregir.</div>`;
-    else if (totalRaw < 0 && e.carbs > 0) html += `<div class="dose-note" style="color:var(--amber);">El IOB cubre parte del bolo. Verificar en 1h.</div>`;
-    html += `</div><div class="calc-detail">`;
-    const rows = [
-      ['Glucemia actual', e.bg + ' mg/dL'],
-      ['Meta', e.target + ' mg/dL'],
-      ['Corrección bruta', (e.grossCorr > 0 ? '+' : '') + e.grossCorr.toFixed(1) + ' U'],
-      ['IOB total activo', '−' + e.iob.toFixed(1) + ' U']
-    ];
-    if (e.carbs > 0) rows.push(['Bolo comida (' + e.carbs + 'g)', '+' + e.mealBolus.toFixed(1) + ' U']);
-    rows.push(['ISF usado', e.isf + ' mg/dL/U']);
-    rows.forEach(([l, v]) => { html += `<div class="detail-row"><span class="dl">${l}</span><span class="dv">${v}</span></div>`; });
-    html += `</div>`;
-  }
-  const t = new Date(e.ts);
-  html += `<div class="ts-row">${t.toLocaleString('es-CR')}</div></div>`;
-  r.innerHTML = html;
-  r.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-}
+  // Referencia al documento ÚNICO compartido en la nube
+  const docRef = doc(db, "compartido", "gabriel");
 
-function renderHistory() {
-  const el = document.getElementById('history-list');
-  if (!history.length) { el.innerHTML = '<div class="empty">Sin registros aún.</div>'; return; }
-  el.innerHTML = history.slice(0, 80).map(e => {
-    const t = new Date(e.ts);
-    const ds = t.toLocaleDateString('es-CR', { day: '2-digit', month: '2-digit' }) + ' ' + t.toLocaleTimeString('es-CR', { hour: '2-digit', minute: '2-digit' });
-    let badge = '';
-    if (e.hypoLevel === 2) badge = '<span class="hist-badge b-red">N2</span>';
-    else if (e.hypoLevel === 1) badge = '<span class="hist-badge b-amber">N1</span>';
-    const carbTxt = e.carbs > 0 ? ' · ' + e.carbs + 'g' + (e.carbSource === 'foto' ? ' 📷' : '') : '';
-    const dc = e.totalDose === 0 ? 'var(--green)' : 'var(--accent-2)';
-    const doseTxt = e.hypoLevel > 0 ? '—' : e.totalDose + 'U';
-    return `<div class="hist-item"><div><div class="hist-bg">${e.bg} mg/dL${badge}${carbTxt}</div><div class="hist-meta">${ds} · IOB ${e.iob}U</div></div><div class="hist-dose" style="color:${dc};">${doseTxt}</div></div>`;
-  }).join('');
-}
+  // Variables globales de la app
+  let settings = { isf: 45, target: 100, ic: 12, duration: 4 };
+  let history = [];
+  let timerInterval = null, timerSecs = 900;
+  let lastCarbSource = 'manual';
 
-function clearHistory() {
-  if (!history.length) return;
-  if (confirm('¿Borrar todo el historial? Esto no se puede deshacer.')) {
-    history = [];
-    saveLS();
-    renderHistory();
-  }
-}
-
-function downloadCSV() {
-  if (!history.length) { alert('Sin registros para descargar.'); return; }
-  const hd = ['Fecha','Hora','Glucemia_mgdL','Nivel_Hipo','Dosis_Total_U','IOB_U','Correccion_Bruta_U','Correccion_Neta_U','Carbohidratos_g','Origen_Carbos','Bolo_Comida_U','Dosis1_U','Dosis1_horas','Dosis2_U','Dosis2_horas','ISF','Meta','IC'];
-  const rows = history.map(e => {
-    const t = new Date(e.ts);
-    return [t.toLocaleDateString('es-CR'), t.toLocaleTimeString('es-CR'), e.bg, e.hypoLevel || 0, e.totalDose, e.iob, e.grossCorr, e.netCorr, e.carbs || 0, e.carbSource || '', e.mealBolus || 0, e.d1u || 0, e.d1h || 0, e.d2u || 0, e.d2h || 0, e.isf, e.target, e.ic];
-  });
-  const csv = [hd, ...rows].map(r => r.map(c => `"${c}"`).join(',')).join('\n');
-  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'Gabriel_Humalog_' + new Date().toISOString().slice(0, 10) + '.csv';
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-}
-
-function startTimer() {
-  stopTimer();
-  timerSecs = 900;
-  document.getElementById('timer-display').style.display = 'block';
-  document.getElementById('timer-btn').style.display = 'none';
-  timerInterval = setInterval(() => {
-    timerSecs--;
-    const m = Math.floor(timerSecs / 60), s = timerSecs % 60;
-    document.getElementById('timer-count').textContent = (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
-    if (timerSecs <= 0) {
-      clearInterval(timerInterval); timerInterval = null;
-      const tc = document.getElementById('timer-count');
-      tc.textContent = '00:00'; tc.style.color = 'var(--red)';
-      try { navigator.vibrate && navigator.vibrate([200,100,200]); } catch(e){}
+  // 2. ESCUCHA EN TIEMPO REAL (onSnapshot)
+  // Cada vez que tú o alguien más calcule una dosis o cambie un ajuste, 
+  // la pantalla de todos los usuarios conectados se actualizará mágicamente en segundos.
+  onSnapshot(docRef, (docSnap) => {
+    if (docSnap.exists()) {
+      const data = docSnap.data();
+      if (data.settings) settings = data.settings;
+      if (data.history) history = data.history;
     }
-  }, 1000);
-}
-function stopTimer() {
-  if (timerInterval) clearInterval(timerInterval);
-  timerInterval = null;
-  const td = document.getElementById('timer-display'), tb = document.getElementById('timer-btn'), tc = document.getElementById('timer-count');
-  if (td) td.style.display = 'none';
-  if (tb) tb.style.display = 'block';
-  if (tc) { tc.textContent = '15:00'; tc.style.color = 'var(--text)'; }
-}
+    updateICHint();
+    fillSettings();
+    // Si el usuario está viendo el historial, lo refrescamos automáticamente
+    if (document.getElementById('view-history').classList.contains('active')) {
+      renderHistory();
+    }
+  }, (error) => {
+    console.error("Error leyendo datos en tiempo real:", error);
+  });
 
-loadData();
+  // 3. GUARDAR EN LA NUBE (Reemplaza por completo al localStorage)
+  async function saveFirebaseData() {
+    try {
+      await setDoc(docRef, { settings, history }, { merge: true });
+    } catch (e) {
+      console.error("Error guardando en la nube:", e);
+    }
+  }
+
+  // Hacer funciones accesibles para los botones HTML (onclick)
+  window.showView = showView;
+  window.calculate = calculate;
+  window.toggleDose2 = toggleDose2;
+  window.toggleMeal = toggleMeal;
+  window.handlePhoto = handlePhoto;
+  window.clearHistory = clearHistory;
+  window.downloadCSV = downloadCSV;
+  window.startTimer = startTimer;
+  window.stopTimer = stopTimer;
+  window.saveSettings = saveSettings;
+  window.onBgChange = onBgChange;
+  window.clearResult = clearResult;
+
+  function updateICHint() {
+    const el = document.getElementById('ic-hint');
+    if (el) el.textContent = '1U de Humalog cubre ' + settings.ic + 'g de carbohidratos';
+  }
+
+  function fillSettings() {
+    document.getElementById('s-isf').value = settings.isf;
+    document.getElementById('s-target').value = settings.target;
+    document.getElementById('s-ic').value = settings.ic;
+    document.getElementById('s-dur').value = settings.duration;
+  }
+
+  async function saveSettings() {
+    settings.isf = parseFloat(document.getElementById('s-isf').value) || 45;
+    settings.target = parseFloat(document.getElementById('s-target').value) || 100;
+    settings.ic = parseFloat(document.getElementById('s-ic').value) || 12;
+    settings.duration = parseFloat(document.getElementById('s-dur').value) || 4;
+    
+    await saveFirebaseData(); // Se guarda en la nube para todos
+    updateICHint();
+    const t = document.getElementById('save-toast');
+    t.style.display = 'block';
+    setTimeout(() => t.style.display = 'none', 2000);
+  }
+
+  function showView(v) {
+    ['main','hypo','history','settings'].forEach(id => {
+      document.getElementById('view-'+id).classList.toggle('active', id === v);
+    });
+    if (v === 'history') renderHistory();
+    if (v === 'settings') fillSettings();
+    if (v !== 'hypo') stopTimer();
+    window.scrollTo(0, 0);
+  }
+
+  function getHypoLevel(bg) { if (bg < 54) return 2; if (bg < 70) return 1; return 0; }
+
+  function onBgChange() {
+    clearResult();
+    const bg = parseFloat(document.getElementById('bg').value);
+    const h = document.getElementById('bg-level-hint');
+    if (!bg || bg <= 0) { h.style.display = 'none'; return; }
+    if (bg < 54) {
+      h.style.display = 'block';
+      h.style.background = 'var(--red-bg)';
+      h.style.color = 'var(--red)';
+      h.innerHTML = '<b>Nivel 2</b> — Glucemia crítica. No calcular dosis. <span class="lk" onclick="showView(\'hypo\')">Ver protocolo →</span>';
+    } else if (bg < 70) {
+      h.style.display = 'block';
+      h.style.background = 'var(--amber-bg)';
+      h.style.color = 'var(--amber)';
+      h.innerHTML = '<b>Nivel 1</b> — Hipoglucemia. No corregir con insulina. <span class="lk" onclick="showView(\'hypo\')">Ver regla 15-15 →</span>';
+    } else { h.style.display = 'none'; }
+  }
+
+  function calcIOB(u, hrs) { if (!u || !hrs || hrs >= settings.duration) return 0; return Math.max(0, u * (1 - hrs / settings.duration)); }
+  function round05(v) { return Math.round(v * 2) / 2; }
+
+  function toggleDose2() {
+    const b = document.getElementById('dose2-block');
+    const btn = document.getElementById('btn-dose2');
+    const vis = b.style.display !== 'none';
+    b.style.display = vis ? 'none' : 'block';
+    btn.textContent = vis ? '+ Segunda dosis previa' : '− Quitar segunda dosis';
+    clearResult();
+  }
+  function toggleMeal() {
+    document.getElementById('meal-block').style.display = document.getElementById('meal-toggle').checked ? 'block' : 'none';
+    clearResult();
+  }
+  function clearResult() { document.getElementById('result').innerHTML = ''; }
+
+  // [Tu función handlePhoto original permanece igual]
+  async function handlePhoto(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    lastCarbSource = 'foto';
+    const status = document.getElementById('photo-status');
+    const bd = document.getElementById('breakdown');
+    status.style.display = 'block';
+    status.innerHTML = '<span class="spinner"></span> Analizando la foto...';
+    bd.style.display = 'none';
+
+    try {
+      const b64 = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(r.result.split(',')[1]);
+        r.onerror = rej;
+        r.readAsDataURL(file);
+      });
+      const mediaType = file.type || 'image/jpeg';
+
+      const response = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-6",
+          max_tokens: 1000,
+          messages: [{
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", media_type: mediaType, data: b64 } },
+              { type: "text", text: "Eres un asistente nutricional para una persona con diabetes tipo 1 en Costa Rica. Analiza esta foto de comida e identifica cada alimento visible con su contenido aproximado de carbohidratos en gramos. Considera porciones típicas costarricenses (gallo pinto, arroz, frijoles, plátano, tortilla, etc). Responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional, sin markdown, con esta estructura exacta: {\"items\":[{\"alimento\":\"nombre\",\"carbos\":number}],\"total\":number,\"nota\":\"breve nota educativa de máximo 12 palabras sobre cómo estimar\"}. Los carbos son gramos netos de carbohidrato. Si no puedes ver comida claramente, devuelve items vacío y total 0 con nota explicativa." }
+            ]
+          }]
+        })
+      });
+
+      const data = await response.json();
+      let text = data.content.filter(c => c.type === 'text').map(c => c.text).join('').trim();
+      text = text.replace(/```json/g, '').replace(/```/g, '').trim();
+      const parsed = JSON.parse(text);
+
+      if (!parsed.items || parsed.items.length === 0) {
+        status.innerHTML = '<span style="color:var(--amber)">No se identificó comida con claridad. Ingresá los carbos manualmente.</span>';
+        return;
+      }
+
+      let bdHtml = '<div class="breakdown-title">Desglose estimado</div>';
+      parsed.items.forEach(it => {
+        bdHtml += `<div class="bd-row"><span class="food">${it.alimento}</span><span class="g">~${Math.round(it.carbos)}g</span></div>`;
+      });
+      bdHtml += `<div class="bd-total"><span>Total</span><span class="g">~${Math.round(parsed.total)}g</span></div>`;
+      if (parsed.nota) bdHtml += `<div style="font-size:11px; color:var(--text-dim); margin-top:9px; line-height:1.5;"><i class="ti ti-bulb" style="vertical-align:-1px;"></i> ${parsed.nota}</div>`;
+      bd.innerHTML = bdHtml;
+      bd.style.display = 'block';
+
+      document.getElementById('carbs').value = Math.round(parsed.total);
+      status.innerHTML = '<span style="color:var(--green)"><i class="ti ti-check"></i> Estimación lista — revisá y ajustá si hace falta</span>';
+      clearResult();
+
+    } catch (err) {
+      status.innerHTML = '<span style="color:var(--red)">No se pudo analizar (¿hay internet?). Ingresá los carbos manualmente.</span>';
+    }
+  }
+
+  async function calculate() {
+    const bg = parseFloat(document.getElementById('bg').value);
+    if (!bg || bg < 20) { alert('Ingresá la glucemia actual.'); return; }
+
+    const level = getHypoLevel(bg);
+    const d1u = parseFloat(document.getElementById('d1u').value) || 0;
+    const d1h = parseFloat(document.getElementById('d1h').value) || 0;
+    const d2u = parseFloat(document.getElementById('d2u').value) || 0;
+    const d2h = parseFloat(document.getElementById('d2h').value) || 0;
+    const carbsVal = document.getElementById('meal-toggle').checked ? (parseFloat(document.getElementById('carbs').value) || 0) : 0;
+
+    const totalIOB = calcIOB(d1u, d1h) + calcIOB(d2u, d2h);
+    const grossCorr = (bg - settings.target) / settings.isf;
+    const netCorr = grossCorr - totalIOB;
+    const mealBolus = carbsVal > 0 ? carbsVal / settings.ic : 0;
+    const totalRaw = netCorr + mealBolus;
+    const totalDose = level > 0 ? 0 : Math.max(0, round05(totalRaw));
+    const stackWarn = (d1h > 0 && d1h <= 2 && d1u > 0) || (d2h > 0 && d2h <= 2 && d2u > 0);
+
+    const entry = {
+      ts: new Date().toISOString(), bg, d1u, d1h, d2u, d2h,
+      iob: +totalIOB.toFixed(1), grossCorr: +grossCorr.toFixed(1), netCorr: +netCorr.toFixed(1),
+      carbs: carbsVal, carbSource: carbsVal > 0 ? lastCarbSource : '', mealBolus: +mealBolus.toFixed(1),
+      totalDose, hypoLevel: level, isf: settings.isf, target: settings.target, ic: settings.ic
+    };
+    
+    history = [entry, ...history].slice(0, 300);
+    await saveFirebaseData(); // Guardar en la nube para que todos lo vean
+    renderResult(entry, stackWarn, totalRaw);
+    lastCarbSource = 'manual';
+  }
+
+  function renderResult(e, stackWarn, totalRaw) {
+    const r = document.getElementById('result');
+    let html = '<div class="result-card">';
+
+    if (e.hypoLevel === 2) {
+      html += `<div class="alert-band alert-danger"><div class="at"><i class="ti ti-alert-triangle"></i> Hipoglucemia Nivel 2 — &lt;54 mg/dL</div><div class="ad">No administrar insulina.<br>Si puede ingerir: 15g glucosa rápida (regla 15-15).<br>Si no puede ingerir: glucagón inmediato.<br>Reevaluar tratamiento con médico.</div><button class="inline-action" onclick="showView('hypo')">Ver protocolo completo →</button></div>`;
+    } else if (e.hypoLevel === 1) {
+      html += `<div class="alert-band alert-warn"><div class="at"><i class="ti ti-alert-circle"></i> Hipoglucemia Nivel 1 — 54–69 mg/dL</div><div class="ad">No administrar insulina.<br>Consumir 15g de carbos rápidos, medir en 15 min, repetir si sigue &lt;70.</div><button class="inline-action" onclick="showView('hypo')">Iniciar temporizador 15-15 →</button></div>`;
+    } else {
+      if (stackWarn) html += `<div class="alert-mini" style="background:var(--amber-bg); color:var(--amber);"><i class="ti ti-stack-2"></i> Dosis reciente (&lt;2h) — IOB elevado, riesgo de apilamiento.</div>`;
+      const dc = e.totalDose === 0 ? 'var(--green)' : 'var(--text)';
+      html += `<div class="dose-hero"><div class="dose-label">Dosis recomendada</div><div class="dose-num display-font" style="color:${dc};">${e.totalDose}</div><div class="dose-unit">unidades de Humalog</div>`;
+      if (totalRaw < 0 && e.carbs === 0) html += `<div class="dose-note" style="color:var(--green);">El IOB activo ya bajará la glucemia. No corregir.</div>`;
+      else if (totalRaw < 0 && e.carbs > 0) html += `<div class="dose-note" style="color:var(--amber);">El IOB cubre parte del bolo. Verificar en 1h.</div>`;
+      html += `</div><div class="calc-detail">`;
+      const rows = [
+        ['Glucemia actual', e.bg + ' mg/dL'],
+        ['Meta', e.target + ' mg/dL'],
+        ['Corrección bruta', (e.grossCorr > 0 ? '+' : '') + e.grossCorr.toFixed(1) + ' U'],
+        ['IOB total activo', '−' + e.iob.toFixed(1) + ' U']
+      ];
+      if (e.carbs > 0) rows.push(['Bolo comida (' + e.carbs + 'g)', '+' + e.mealBolus.toFixed(1) + ' U']);
+      rows.push(['ISF usado', e.isf + ' mg/dL/U']);
+      rows.forEach(([l, v]) => { html += `<div class="detail-row"><span class="dl">${l}</span><span class="dv">${v}</span></div>`; });
+      html += `</div>`;
+    }
+    const t = new Date(e.ts);
+    html += `<div class="ts-row">${t.toLocaleString('es-CR')}</div></div>`;
+    r.innerHTML = html;
+    r.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function renderHistory() {
+    const el = document.getElementById('history-list');
+    if (!history || !history.length) { el.innerHTML = '<div class="empty">Sin registros aún.</div>'; return; }
+    el.innerHTML = history.slice(0, 80).map(e => {
+      const t = new Date(e.ts);
+      const ds = t.toLocaleDateString('es-CR', { day: '2-digit', month: '2-digit' }) + ' ' + t.toLocaleTimeString('es-CR', { hour: '2-digit', minute: '2-digit' });
+      let badge = '';
+      if (e.hypoLevel === 2) badge = '<span class="hist-badge b-red">N2</span>';
+      else if (e.hypoLevel === 1) badge = '<span class="hist-badge b-amber">N1</span>';
+      const carbTxt = e.carbs > 0 ? ' · ' + e.carbs + 'g' + (e.carbSource === 'foto' ? ' 📷' : '') : '';
+      const dc = e.totalDose === 0 ? 'var(--green)' : 'var(--accent-2)';
+      const doseTxt = e.hypoLevel > 0 ? '—' : e.totalDose + 'U';
+      return `<div class="hist-item"><div><div class="hist-bg">${e.bg} mg/dL${badge}${carbTxt}</div><div class="hist-meta">${ds} · IOB ${e.iob}U</div></div><div class="hist-dose" style="color:${dc};">${doseTxt}</div></div>`;
+    }).join('');
+  }
+
+  async function clearHistory() {
+    if (!history.length) return;
+    if (confirm('¿Borrar todo el historial? Esto no se puede deshacer.')) {
+      history = [];
+      await saveFirebaseData();
+    }
+  }
+
+  function downloadCSV() {
+    if (!history.length) { alert('Sin registros para descargar.'); return; }
+    const hd = ['Fecha','Hora','Glucemia_mgdL','Nivel_Hipo','Dosis_Total_U','IOB_U','Correccion_Bruta_U','Correccion_Neta_U','Carbohidratos_g','Origen_Carbos','Bolo_Comida_U','Dosis1_U','Dosis1_horas','Dosis2_U','Dosis2_horas','ISF','Meta','IC'];
+    const rows = history.map(e => {
+      const t = new Date(e.ts);
+      return [t.toLocaleDateString('es-CR'), t.toLocaleTimeString('es-CR'), e.bg, e.hypoLevel || 0, e.totalDose, e.iob, e.grossCorr, e.netCorr, e.carbs || 0, e.carbSource || '', e.mealBolus || 0, e.d1u || 0, e.d1h || 0, e.d2u || 0, e.d2h || 0, e.isf, e.target, e.ic];
+    });
+    const csv = [hd, ...rows].map(r => r.map(c => `"${c}"`).join(',')).join('\n');
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'Gabriel_Humalog_' + new Date().toISOString().slice(0, 10) + '.csv';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  }
+
+  function startTimer() {
+    stopTimer();
+    timerSecs = 900;
+    document.getElementById('timer-display').style.display = 'block';
+    document.getElementById('timer-btn').style.display = 'none';
+    timerInterval = setInterval(() => {
+      timerSecs--;
+      const m = Math.floor(timerSecs / 60), s = timerSecs % 60;
+      document.getElementById('timer-count').textContent = (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+      if (timerSecs <= 0) {
+        clearInterval(timerInterval); timerInterval = null;
+        const tc = document.getElementById('timer-count');
+        tc.textContent = '00:00'; tc.style.color = 'var(--red)';
+        try { navigator.vibrate && navigator.vibrate([200,100,200]); } catch(e){}
+      }
+    }, 1000);
+  }
+  function stopTimer() {
+    if (timerInterval) clearInterval(timerInterval);
+    timerInterval = null;
+    const td = document.getElementById('timer-display'), tb = document.getElementById('timer-btn'), tc = document.getElementById('timer-count');
+    if (td) td.style.display = 'none';
+    if (tb) tb.style.display = 'block';
+    if (tc) { tc.textContent = '15:00'; tc.style.color = 'var(--text)'; }
+  }
 </script>
 </body>
 </html>
